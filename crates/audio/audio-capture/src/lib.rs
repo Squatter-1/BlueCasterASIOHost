@@ -58,6 +58,7 @@ mod loopback;
 // For a backend that gets its packets in a callback
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 mod packets;
+pub mod asio_host;
 pub mod path;
 pub mod received;
 mod remote;
@@ -68,6 +69,25 @@ pub mod request;
 mod side;
 mod silence;
 pub mod supervise;
+// asio_drivers: installed 64-bit ASIO drivers discovered in the Windows registry
+#[cfg(windows)]
+pub use win_sys::asio::{enumerate_asio_drivers, AsioDriverInfo};
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsioDriverInfo {
+    /// Registry subkey name under `HKLM\SOFTWARE\ASIO`.
+    pub key_name: String,
+    /// Human-readable driver title.
+    pub display_name: String,
+    /// COM class identifier string.
+    pub clsid: String,
+}
+
+#[cfg(not(windows))]
+pub fn enumerate_asio_drivers() -> Vec<AsioDriverInfo> {
+    Vec::new()
+}
 #[cfg(windows)]
 #[path = "windows/cable.rs"]
 mod system_cable;
@@ -151,6 +171,14 @@ pub enum Source {
     /// one sends ([`received::Origin::PcLink`]), delivered as
     /// [`Source::Received`]. Always opened in this process.
     PcLink,
+    /// Direct PCM input capture from an installed 64-bit Steinberg ASIO driver.
+    /// Always opened in this process so the COM driver runs in the core host.
+    AsioHost {
+        /// Registry subkey name under `HKLM\SOFTWARE\ASIO` (e.g. `"ASIOBlue"`).
+        driver_key: String,
+        /// Human-readable driver title from the `"Description"` registry value.
+        driver_name: String,
+    },
     /// BlueCaster's own virtual audio cable (developer mode), read from its
     /// driver: what apps play to it, as float stereo at the requested rate.
     /// `number`: the cable's, None = the one with the lowest. Windows only.
@@ -276,6 +304,7 @@ enum Backend {
     Remote(Box<dyn AgentChannel>),
     /// Bluetooth receive, or the PC audio link
     Received(received::Origin),
+    AsioHost(asio_host::Opened),
     #[cfg(windows)]
     Cable(cable::Opened<system_cable::SystemPort>),
 }
@@ -295,7 +324,7 @@ pub struct Capture {
 /// through the agent (`generated_in_agent`, [`generate_in_agent`]).
 fn opens_here(source: &Source, generated_in_agent: bool) -> bool {
     match source {
-        Source::Received | Source::PcLink | Source::Cable { .. } => true,
+        Source::Received | Source::PcLink | Source::AsioHost { .. } | Source::Cable { .. } => true,
         Source::TestTone | Source::Signal { .. } => !generated_in_agent,
         _ => false,
     }
@@ -361,6 +390,12 @@ impl Capture {
                     _ => received::Origin::Bluetooth,
                 };
                 (received::format(rate), STEREO_MASK, Backend::Received(origin))
+            }
+            Source::AsioHost { driver_key, driver_name } => {
+                let rate = options.preferred_rate.filter(|&r| r >= 8000).unwrap_or(DEFAULT_RATE);
+                let o = asio_host::Opened::open(driver_key, driver_name, rate)?;
+                let mask = if o.format.channels == 1 { 0x4 } else { STEREO_MASK };
+                (o.format, mask, Backend::AsioHost(o))
             }
             #[cfg(windows)]
             Source::Cable { number } => {
@@ -429,6 +464,18 @@ impl Capture {
                     .spawn(move || {
                         let _guard = PanicGuard(thread_shared.clone());
                         received::run(origin, rate, sink, thread_shared)
+                    })
+                    .map_err(|e| CaptureError::Thread(e.to_string()))?;
+                (thread, shared)
+            }
+            Backend::AsioHost(o) => {
+                let shared = Arc::new(Shared::default());
+                let thread_shared = shared.clone();
+                let thread = thread::Builder::new()
+                    .name("asio-host".into())
+                    .spawn(move || {
+                        let _guard = PanicGuard(thread_shared.clone());
+                        o.run(sink, thread_shared)
                     })
                     .map_err(|e| CaptureError::Thread(e.to_string()))?;
                 (thread, shared)
@@ -626,6 +673,7 @@ mod tests {
         assert!(opens_here(&Source::Signal { text: "sweep".into() }, false));
         assert!(opens_here(&Source::Received, false));
         assert!(opens_here(&Source::PcLink, false));
+        assert!(opens_here(&Source::AsioHost { driver_key: "k".into(), driver_name: "n".into() }, false));
         assert!(opens_here(&Source::Cable { number: None }, false));
         // What Windows plays is only reachable in the user's session
         assert!(!opens_here(&Source::SystemLoopback, false));

@@ -56,6 +56,7 @@ pub fn endpoint_for(source: &SourceRequest) -> Option<EndpointChoice> {
         SourceRequest::InputDevice { .. }
         | SourceRequest::Received
         | SourceRequest::PcLink
+        | SourceRequest::AsioHost { .. }
         | SourceRequest::Cable { .. } => None,
         _ => EndpointChoice::for_stream(&VolumeSync::Auto, source),
     }

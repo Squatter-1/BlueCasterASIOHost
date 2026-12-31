@@ -129,6 +129,7 @@ impl EndpointChoice {
                 | SourceRequest::InputDevice { .. }
                 | SourceRequest::Received
                 | SourceRequest::PcLink
+                | SourceRequest::AsioHost { .. }
                 | SourceRequest::Cable { .. },
             ) => None,
             (VolumeSync::Device(id), _) if !id.is_empty() => Some(EndpointChoice::Device(id.clone())),
@@ -1135,5 +1136,6 @@ mod tests {
             Some(EndpointChoice::Device("spk".into()))
         );
         assert_eq!(EndpointChoice::for_stream(&VolumeSync::Device(String::new()), &app), Some(EndpointChoice::Default));
+        assert_eq!(EndpointChoice::for_stream(&VolumeSync::Auto, &SourceRequest::AsioHost { driver_key: "k".into(), driver_name: "n".into() }), None);
     }
 }

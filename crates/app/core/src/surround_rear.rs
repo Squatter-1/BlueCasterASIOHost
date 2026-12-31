@@ -54,6 +54,7 @@ impl WireSource {
             SourceRequest::Application { .. }
             | SourceRequest::Received
             | SourceRequest::PcLink
+            | SourceRequest::AsioHost { .. }
             | SourceRequest::Cable { .. } => return None,
         })
     }

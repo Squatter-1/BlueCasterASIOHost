@@ -514,6 +514,18 @@ fn uplink_source(source: &SourceRequest) -> Option<(Source, bool)> {
         // Paced on its own, silence while nothing is received
         SourceRequest::Received => (Source::Received, false),
         SourceRequest::PcLink => (Source::PcLink, false),
+        SourceRequest::AsioHost { driver_key, driver_name } => {
+            if driver_key.is_empty() {
+                return None;
+            }
+            (
+                Source::AsioHost {
+                    driver_key: driver_key.clone(),
+                    driver_name: driver_name.clone(),
+                },
+                false,
+            )
+        }
         SourceRequest::Cable { number } => (Source::Cable { number: *number }, true),
         SourceRequest::SystemLoopback => (Source::SystemLoopback, true),
         SourceRequest::VirtualDevice { id, .. } | SourceRequest::OutputDevice { id, .. } if !id.is_empty() => {

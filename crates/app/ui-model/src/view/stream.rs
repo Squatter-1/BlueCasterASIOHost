@@ -395,6 +395,16 @@ pub fn source_text(src: &SourceInfo, profile: Option<&Profile>) -> SourceText {
         "bluetooth" => plain(SourceIcon::Bluetooth, t("capture.bluetooth")),
         // What other PCs send over the PC audio link (developer mode)
         "pc_link" => plain(SourceIcon::DesktopSpeaker, t("capture.pc_link")),
+        "asio" => {
+            let title = if !src.name.is_empty() {
+                format!("{} (ASIO)", src.name)
+            } else if let Some(p) = profile.filter(|p| !p.audio_device_name.is_empty()) {
+                format!("{} (ASIO)", p.audio_device_name)
+              } else {
+                "ASIO Input".into()
+            };
+            plain(SourceIcon::DesktopSpeaker, title)
+        }
         "cable" => plain(SourceIcon::DesktopSpeaker, t("capture.cable")),
         "app" => {
             let known = profile

@@ -4,6 +4,9 @@
 
 /// Data without a Win32 call (crate driver-info), at its old paths
 pub use driver_info::{binding, generated_package, inf};
+// asio.rs: registry enumeration and COM host helpers for Steinberg ASIO drivers
+pub mod asio;
+pub use asio::{enumerate_asio_drivers, AsioDriverInfo};
 
 pub mod accent;
 pub mod acl;

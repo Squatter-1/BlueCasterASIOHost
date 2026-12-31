@@ -28,6 +28,13 @@ pub enum SourceRequest {
     TestTone,
     Received,
     PcLink,
+    /// Direct PCM input capture from an installed 64-bit Steinberg ASIO driver.
+    AsioHost {
+        /// Registry subkey name under `HKLM\SOFTWARE\ASIO` (e.g. `"ASIOBlue"`).
+        driver_key: String,
+        /// Human-readable driver title from the `"Description"` registry value.
+        driver_name: String,
+    },
     Cable { number: Option<u32> },
 }
 
@@ -62,6 +69,7 @@ impl SourceRequest {
             SourceRequest::TestTone => ("tone", String::new()),
             SourceRequest::Received => ("bluetooth", String::new()),
             SourceRequest::PcLink => ("pc_link", String::new()),
+            SourceRequest::AsioHost { driver_name, .. } => ("asio", driver_name.clone()),
             SourceRequest::Cable { .. } => ("cable", String::new()),
         };
         SourceInfo { kind, name, waiting: false }
@@ -79,6 +87,7 @@ impl std::fmt::Display for SourceRequest {
             SourceRequest::TestTone => f.write_str("test tone"),
             SourceRequest::Received => f.write_str("Bluetooth receive"),
             SourceRequest::PcLink => f.write_str("PC audio link"),
+            SourceRequest::AsioHost { driver_name, .. } => write!(f, "ASIO ({driver_name})"),
             SourceRequest::Cable { number: Some(n) } => write!(f, "BlueCaster cable {n}"),
             SourceRequest::Cable { number: None } => f.write_str("BlueCaster cable"),
         }

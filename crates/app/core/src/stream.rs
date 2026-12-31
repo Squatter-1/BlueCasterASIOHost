@@ -208,6 +208,7 @@ impl StreamRequest {
                     | SourceRequest::InputDevice { .. }
                     | SourceRequest::Received
                     | SourceRequest::PcLink
+                    | SourceRequest::AsioHost { .. }
                     | SourceRequest::Cable { .. }
             )
     }
@@ -760,6 +761,15 @@ fn open_source(request: &SourceRequest, rate: u32) -> Result<Option<(DeviceSourc
         SourceRequest::TestTone => crate::measure::tone_source(),
         SourceRequest::Received => Source::Received,
         SourceRequest::PcLink => Source::PcLink,
+        SourceRequest::AsioHost { driver_key, driver_name } => {
+            if driver_key.is_empty() {
+                return Err(Msg::new("error.wasapi_init"));
+            }
+            Source::AsioHost {
+                driver_key: driver_key.clone(),
+                driver_name: driver_name.clone(),
+            }
+        }
         SourceRequest::Cable { number } => Source::Cable { number: *number },
         SourceRequest::SystemLoopback => Source::SystemLoopback,
         SourceRequest::VirtualDevice { id, .. } => {
@@ -885,6 +895,7 @@ fn start_source(
 /// pipeline take over, with the same stream settings. Without a pipeline
 /// (between reconnects) the next one is started with the new format. The
 /// error is what ends the session.
+#[allow(clippy::too_many_arguments)]
 fn restart_pipeline(
     pipeline: &mut Option<Pipeline>,
     kind: CodecKind,
@@ -893,6 +904,7 @@ fn restart_pipeline(
     channels: u32,
     input: &SharedInput,
     host: &dyn Host,
+    bypass_dsp: bool,
 ) -> Result<(), Msg> {
     let Some(p) = pipeline.take() else { return Ok(()) };
     let Some(sink) = p.stop() else { return Err(Msg::new("error.encode_thread")) };
@@ -904,7 +916,7 @@ fn restart_pipeline(
             return Err(Msg::new("error.encoder_init"));
         }
     };
-    let (p, new_input) = start_pipeline(encoder, format, mask, channels, encoder_config.mtu, sink, host);
+    let (p, new_input) = start_pipeline(encoder, format, mask, channels, encoder_config.mtu, sink, host, bypass_dsp);
     if let Ok(mut i) = input.0.lock() {
         *i = new_input;
     }
@@ -2230,6 +2242,7 @@ struct SwapLink<'a> {
     remote: &'a RemoteCaps,
     input: &'a SharedInput,
     host: &'a dyn Host,
+    bypass_dsp: bool,
 }
 
 /// A new encoder for `encoder_config` in place of the running one, on the
@@ -2262,8 +2275,16 @@ fn swap_encoder(
     let (mtu, rate) = (encoder_config.mtu, encoder_config.sample_rate);
     info.details = Some(Box::new(codec_details(kind, link.config, link.remote, &*encoder, mtu, rate)));
     let channels = encoder_config.channels;
-    let (p, new_input) =
-        start_pipeline_from(encoder, input_format, input_mask, channels, mtu, (sink, Some(at)), link.host);
+    let (p, new_input) = start_pipeline_from(
+        encoder,
+        input_format,
+        input_mask,
+        channels,
+        mtu,
+        (sink, Some(at)),
+        link.host,
+        link.bypass_dsp,
+    );
     if let Ok(mut i) = link.input.0.lock() {
         *i = new_input;
     }
@@ -2319,6 +2340,7 @@ fn rate_test_apply(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_pipeline(
     encoder: Box<dyn Encoder>,
     format: Format,
@@ -2327,8 +2349,9 @@ fn start_pipeline(
     mtu: u16,
     sink: MediaSink,
     host: &dyn Host,
+    bypass_dsp: bool,
 ) -> (Pipeline, CaptureInput) {
-    start_pipeline_from(encoder, format, mask, channels, mtu, (sink, None), host)
+    start_pipeline_from(encoder, format, mask, channels, mtu, (sink, None), host, bypass_dsp)
 }
 
 /// [`start_pipeline`] going on from where the stream's last pipeline
@@ -2342,6 +2365,7 @@ fn start_pipeline_from(
     mtu: u16,
     (sink, from): (MediaSink, Option<pipeline::packetizer::Continuation>),
     host: &dyn Host,
+    bypass_dsp: bool,
 ) -> (Pipeline, CaptureInput) {
     // The queue guard takes the queue depth as ABR does
     let abr = encoder.abr_active() || encoder.queue_guard_active();
@@ -2363,7 +2387,7 @@ fn start_pipeline_from(
             sub: ipc::AuracastSub::None,
         }),
     );
-    let mix = mix.map(|(h, _)| h);
+    let mix = if bypass_dsp { None } else { mix.map(|(h, _)| h) };
     Pipeline::start_from(
         PipelineConfig {
             encoder,
@@ -2374,16 +2398,20 @@ fn start_pipeline_from(
             buffer: BufferPreset::Standard,
             hold,
             // Volume 0, or Windows' mute key under the output mute
-            mute: Some(Box::new({
-                let volume = host.volume_watch();
-                move || volume.is_zero() || crate::mute_output::key_silenced()
-            })),
-            media_eq: Some(crate::media_eq::handle()),
-            crossfeed: Some(crate::crossfeed::handle()),
+            mute: if bypass_dsp {
+                None
+            } else {
+                Some(Box::new({
+                    let volume = host.volume_watch();
+                    move || volume.is_zero() || crate::mute_output::key_silenced()
+                }))
+            },
+            media_eq: if bypass_dsp { None } else { Some(crate::media_eq::handle()) },
+            crossfeed: if bypass_dsp { None } else { Some(crate::crossfeed::handle()) },
             // The profile's Swap L/R, as on LE Audio (one stream at a time)
-            swap: Some(crate::le_channels::handle()),
+            swap: if bypass_dsp { None } else { Some(crate::le_channels::handle()) },
             // More headphones: one side of the sound, or the mix
-            map: Some(crate::multi_out::primary_map()),
+            map: if bypass_dsp { None } else { Some(crate::multi_out::primary_map()) },
             mix,
             channel_mask: mask,
         },
@@ -2442,7 +2470,7 @@ impl crate::voice::A2dp for A2dpSide<'_> {
         };
         self.info.bitrate_kbps = encoder.bitrate_kbps();
         let (p, new_input) =
-            start_pipeline(encoder, format, mask, self.channels, self.encoder_config.mtu, sink, self.host);
+            start_pipeline(encoder, format, mask, self.channels, self.encoder_config.mtu, sink, self.host, matches!(self.source, SourceRequest::AsioHost { .. }),);
         if let Ok(mut i) = self.input.0.lock() {
             *i = new_input;
         }
@@ -3377,7 +3405,7 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
     // mixer on or off
     crate::matrix_mix::enter_tws_mode(crate::matrix_mix::TwsMode::Classic, req.device);
     let _tws_live = TwsLive::new();
-    let (pipeline, input) = start_pipeline(encoder, format, mask, channels, mtu, sink, &*host);
+    let (pipeline, input) = start_pipeline(encoder, format, mask, channels, mtu, sink, &*host, matches!(source, SourceRequest::AsioHost { .. }),);
     let input = SharedInput(Arc::new(Mutex::new(input)));
     let Some(mut active) = start_source(opened, &source, preferred, &input) else {
         if let Some(s) = pipeline.stop() {
@@ -3388,6 +3416,12 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
     };
     info.source.waiting = active.waiting();
     inner.stream_info(info.clone());
+    let publish_asio = |source: &SourceRequest, info: &StreamInfo| {
+        if matches!(source, SourceRequest::AsioHost { .. }) {
+            audio_capture::asio_host::set_target_sample_rate(info.sample_rate);
+        }
+    };
+    publish_asio(&source, &info);  
 
     // AirPods: each bud's battery and noise control over their own channel,
     // for as long as the session streams (after a reconnect anew). Developer
@@ -3614,7 +3648,15 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
             };
             let new_format = source_format(&opened, format.sample_rate);
             let new_mask = source_mask(&opened);
-            if source_changed((input_format, input_mask), (new_format, new_mask)) {
+            let bypass_changed = matches!(current_source, SourceRequest::AsioHost { .. })
+                != matches!(next, SourceRequest::AsioHost { .. });
+            let asio_driver_changed = matches!(current_source, SourceRequest::AsioHost { .. })
+                && matches!(next, SourceRequest::AsioHost { .. })
+                && current_source != next;
+            if source_changed((input_format, input_mask), (new_format, new_mask))
+                || bypass_changed
+                || asio_driver_changed
+            {
                 tracing::debug!(
                     "audio source: format {input_format:?} (mask 0x{input_mask:x}) -> {new_format:?} (mask 0x{new_mask:x}), starting the pipeline anew"
                 );
@@ -3630,6 +3672,7 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
                     channels,
                     &input,
                     &*host,
+                    matches!(next, SourceRequest::AsioHost { .. }),
                 );
                 if let Err(m) = renewed {
                     inner.notify(StreamState::Error, m);
@@ -3656,6 +3699,7 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
             info.source.waiting = active.waiting();
             inner.stream_info(info.clone());
             current_source = next;
+            publish_asio(&current_source, &info);
         }
 
         // Other bitpools chosen: the link allows the whole range, so only
@@ -3669,7 +3713,13 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
         } else if let Some(b) = inner.take_bitpool_change() {
             encoder_req.set_bitpools(b);
             encoder_config.peer = peer_params(&*host, &remote, kind, channels, &encoder_req);
-            let link = SwapLink { config: &config, remote: &remote, input: &input, host: &*host };
+            let link = SwapLink {
+                config: &config,
+                remote: &remote,
+                input: &input,
+                host: &*host,
+                bypass_dsp: matches!(current_source, SourceRequest::AsioHost { .. }),
+            };
             if let Err(m) =
                 swap_encoder(&mut pipeline, kind, &encoder_config, (input_format, input_mask), &link, &mut info)
             {
@@ -3690,7 +3740,13 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
                 rate_test_apply(change, &mut rate_own, kind, &mut encoder_req, &mut encoder_config, |r| {
                     peer_params(&*host, &remote, kind, channels, r)
                 });
-                let link = SwapLink { config: &config, remote: &remote, input: &input, host: &*host };
+                let link = SwapLink {
+                    config: &config,
+                    remote: &remote,
+                    input: &input,
+                    host: &*host,
+                    bypass_dsp: matches!(current_source, SourceRequest::AsioHost { .. }),
+                };
                 match swap_encoder(&mut pipeline, kind, &encoder_config, (input_format, input_mask), &link, &mut info) {
                     Ok(abr) => {
                         info.abr = abr || (vbr && encoder_config.abr);
@@ -3785,6 +3841,7 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
                         channels,
                         &input,
                         &*host,
+                        matches!(current_source, SourceRequest::AsioHost { .. }),
                     );
                     if let Err(m) = renewed {
                         inner.notify(StreamState::Error, m);
@@ -4329,7 +4386,16 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
             set_queue_max_wait(host.stats(), kind, &encoder_config.peer);
             info.details =
                 Some(Box::new(codec_details(kind, &config, &listed_now, &*encoder, r.mtu, format.sample_rate)));
-            let (p, new_input) = start_pipeline(encoder, input_format, input_mask, channels, r.mtu, sink, &*host);
+            let (p, new_input) = start_pipeline(
+                encoder,
+                input_format,
+                input_mask,
+                channels,
+                r.mtu,
+                sink,
+                &*host,
+                matches!(current_source, SourceRequest::AsioHost { .. }),
+            );
             if let Ok(mut i) = input.0.lock() {
                 *i = new_input;
             }

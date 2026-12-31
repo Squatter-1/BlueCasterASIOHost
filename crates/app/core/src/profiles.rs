@@ -728,6 +728,17 @@ impl Profile {
             // What the PC audio link receives (developer mode, its role
             // "receive"; System Loopback without it)
             "pc_link" => SourceRequest::PcLink,
+            "asio" => {
+                let driver_name = if self.audio_device_name.trim().is_empty() {
+                    self.audio_device_id.clone()
+                } else {
+                    self.audio_device_name.clone()
+                };
+                SourceRequest::AsioHost {
+                    driver_key: self.audio_device_id.clone(),
+                    driver_name,
+                }
+            }
             // BlueCaster's own virtual audio cable (developer mode; System
             // Loopback without it): the one numbered audio_device_id, else
             // the one with the lowest number

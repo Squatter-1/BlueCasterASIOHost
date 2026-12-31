@@ -288,6 +288,7 @@ pub fn capture_value(p: &Profile) -> String {
         "app" => format!("app:{}", p.app_exe.to_lowercase()),
         "bluetooth" => "bluetooth".into(),
         "pc_link" => "pc_link".into(),
+        "asio" => format!("asio:{}", p.audio_device_id),
         "cable" => "cable".into(),
         _ => "loopback".into(),
     }
@@ -372,6 +373,14 @@ pub fn with_capture(p: &Profile, value: &str, devices: &[AudioDevice], apps: &[A
         out.capture_mode = "bluetooth".into();
     } else if value == "pc_link" {
         out.capture_mode = "pc_link".into();
+    } else if let Some(key_name) = value.strip_prefix("asio:") {
+        out.capture_mode = "asio".into();
+        out.audio_device_id = key_name.to_string();
+        out.audio_device_name = audio_capture::enumerate_asio_drivers()
+            .into_iter()
+            .find(|d| d.key_name == key_name)
+            .map(|d| d.display_name)
+            .unwrap_or_else(|| key_name.to_string());
     } else if value == "cable" {
         out.capture_mode = "cable".into();
         // The first cable: a number would be here
@@ -490,6 +499,12 @@ pub fn device_sources(p: &Profile, lists: AudioLists<'_>, all: bool, mic_id: &st
         },
     );
     let mut out = vec![loopback];
+    for drv in audio_capture::enumerate_asio_drivers() {
+        out.push(ListOption::new(
+            format!("asio:{}", drv.key_name),
+            format!("{} (ASIO Bit-Transparent)", drv.display_name),
+     ));
+    }
     out.extend(outputs);
     out.extend(virtual_devices);
     out.extend(apps);
@@ -517,6 +532,7 @@ pub fn capture_hint(mode: &str) -> String {
         "app" => format!("{}\n{}", t("capture.hint_app"), t("capture.app_hint")),
         "bluetooth" => t("capture.hint_bluetooth"),
         "pc_link" => t("capture.hint_pc_link"),
+        "asio" => "Direct ASIO input capture (EQ, mixer and volume DSP disabled).".into(),
         "cable" => t("capture.hint_cable"),
         _ => t("capture.hint_loopback"),
     }
