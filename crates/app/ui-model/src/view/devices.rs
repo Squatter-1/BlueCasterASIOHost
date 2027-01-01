@@ -597,6 +597,8 @@ pub struct CaptureFormat {
     pub bits: u16,
     /// That profile's (sample rate, bit depth), 0 for Auto
     pub off: Option<(u32, u32)>,
+    /// Selected ASIO driver is waiting (unavailable or locked by a DAW at a different sample rate)
+    pub asio_waiting: bool,
 }
 
 /// The format Windows mixes the captured device in (None while unknown),
@@ -607,13 +609,29 @@ pub fn capture_format(
     devices: &[AudioDevice],
     snap: &Snapshot,
 ) -> Option<CaptureFormat> {
+    if fields.capture_mode == "asio" {
+        let info = snap.stream.info.as_ref();
+        let src = info.and_then(|i| i.source.as_ref());
+        let waiting = snap.stream.state == StreamState::Streaming
+            && src.is_some_and(|s| s.kind == "asio" && s.waiting);
+        if !waiting {
+            return None;
+        }
+        let codec_rate = info.map(|i| i.sample_rate).unwrap_or(48_000);
+        return Some(CaptureFormat {
+            rate: codec_rate,
+            bits: 32,
+            off: None,
+            asio_waiting: true,
+        });
+    }
     let d = capture_device(&fields.capture_mode, &fields.audio_device_id, devices)?;
     let (rate, bits) = (d.mix_rate?, d.mix_bits?);
     let off = profiles.iter().map(|p| streamed_format(p, snap)).find(|&(r, b)| {
         let m = format_mismatch(r, b, d.mix_rate, d.mix_bits);
         m.rate || m.bits
     });
-    Some(CaptureFormat { rate, bits, off })
+    Some(CaptureFormat { rate, bits, off, asio_waiting: false })
 }
 
 /// "24-bit" (the translated 16 and 24-bit)
@@ -630,6 +648,12 @@ pub fn format_text(rate: u32, bits: u32) -> String {
 /// with both formats. It speaks of the codec, never of the profile by its
 /// name.
 pub fn format_warning(c: &CaptureFormat) -> Option<String> {
+    if c.asio_waiting {
+        return Some(format!(
+            "ASIO driver is unavailable or locked at a different sample rate (Bluetooth codec requires {} Hz). Set your audio source or ASIO driver to {} Hz.",
+            c.rate, c.rate
+        ));
+    }
     let (rate, bits) = c.off?;
     let rate = if rate != 0 { rate } else { c.rate };
     Some(t!("ui.profile.format_differs", format_text(rate, bits), format_text(c.rate, u32::from(c.bits))))

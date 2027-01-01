@@ -69,9 +69,8 @@ pub mod request;
 mod side;
 mod silence;
 pub mod supervise;
-// asio_drivers: installed 64-bit ASIO drivers discovered in the Windows registry
 #[cfg(windows)]
-pub use win_sys::asio::{enumerate_asio_drivers, AsioDriverInfo};
+pub use win_sys::asio::AsioDriverInfo;
 
 #[cfg(not(windows))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +81,58 @@ pub struct AsioDriverInfo {
     pub display_name: String,
     /// COM class identifier string.
     pub clsid: String,
+    /// Lowercase DLL filename from `InprocServer32`.
+    pub dll_name: String,
+}
+
+#[derive(serde::Deserialize)]
+struct AsioDriverManifest {
+    #[serde(default)]
+    drivers: Vec<AsioDriverRule>,
+}
+
+#[derive(serde::Deserialize)]
+struct AsioDriverRule {
+    #[serde(default)]
+    key_names: Vec<String>,
+    #[serde(default)]
+    dll_names: Vec<String>,
+    #[serde(default)]
+    clsids: Vec<String>,
+}
+
+/// Embedded whitelist manifest of 64-bit ASIO drivers verified to support the
+/// ASIO Host input capture contract (`is_input = 1`).
+const ASIO_DRIVER_MANIFEST_JSON: &str = include_str!("../asio_drivers.json");
+
+/// Enumerates installed 64-bit ASIO drivers that match `asio_drivers.json`
+/// (or an optional user override file `asio_drivers.json` next to the executable).
+#[cfg(windows)]
+pub fn enumerate_asio_drivers() -> Vec<AsioDriverInfo> {
+    let manifest_text = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|dir| dir.join("asio_drivers.json")))
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_else(|| ASIO_DRIVER_MANIFEST_JSON.to_string());
+
+    let Ok(manifest) = serde_json::from_str::<AsioDriverManifest>(&manifest_text) else {
+        tracing::warn!("asio_drivers.json: failed to parse manifest");
+        return Vec::new();
+    };
+
+    win_sys::asio::enumerate_asio_drivers()
+        .into_iter()
+        .filter(|drv| {
+            let key = drv.key_name.trim().to_lowercase();
+            let dll = drv.dll_name.trim().to_lowercase();
+            let clsid = drv.clsid.trim();
+            manifest.drivers.iter().any(|rule| {
+                (!clsid.is_empty() && rule.clsids.iter().any(|c| c.trim().eq_ignore_ascii_case(clsid)))
+                    || (!dll.is_empty() && rule.dll_names.iter().any(|d| d.trim().eq_ignore_ascii_case(&dll)))
+                    || (!key.is_empty() && rule.key_names.iter().any(|k| k.trim().eq_ignore_ascii_case(&key)))
+            })
+        })
+        .collect()
 }
 
 #[cfg(not(windows))]

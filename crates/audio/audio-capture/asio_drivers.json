@@ -1,0 +1,58 @@
+{
+  "drivers": [
+    {
+      "name": "ASIOBlue Bridge",
+      "key_names": ["asioblue"],
+      "dll_names": ["asioblue.dll"],
+      "clsids": []
+    },
+    {
+      "name": "Voicemeeter Virtual ASIO",
+      "key_names": [
+        "voicemeeter virtual asio",
+        "voicemeeter aux virtual asio",
+        "voicemeeter insert virtual asio",
+        "voicemeeter potato insert virtual asio"
+      ],
+      "dll_names": [
+        "voicemeeterasio64.dll",
+        "voicemeeterauxasio64.dll",
+        "voicemeeterinsertasio64.dll"
+      ],
+      "clsids": [
+        "{05B8701A-9311-489B-8B75-6C0A9C721D6C}",
+        "{C36E2C59-F611-409C-8353-04277101A717}"
+      ]
+    },
+    {
+      "name": "Cockos ReaRoute ASIO",
+      "key_names": ["rearoute asio", "rearoute asio (x64)"],
+      "dll_names": ["rearoute.dll", "rearoute64.dll"],
+      "clsids": []
+    },
+    {
+      "name": "JACK Router",
+      "key_names": ["jackrouter"],
+      "dll_names": ["jackrouter.dll", "jackrouter64.dll"],
+      "clsids": []
+    },
+    {
+      "name": "ODEUS ASIO Link Pro",
+      "key_names": ["asio link pro"],
+      "dll_names": ["asiolinkpro_x64.dll"],
+      "clsids": []
+    },
+    {
+      "name": "Synchronous Audio Router",
+      "key_names": ["synchronous audio router"],
+      "dll_names": ["sarasio.dll"],
+      "clsids": []
+    },
+    {
+      "name": "FlexASIO",
+      "key_names": ["flexasio"],
+      "dll_names": ["flexasio.dll"],
+      "clsids": []
+    }
+  ]
+}

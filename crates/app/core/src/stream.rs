@@ -887,6 +887,18 @@ fn start_source(
             }
             Some(ActiveSource::App(app))
         }
+        (None, SourceRequest::AsioHost { driver_key, driver_name }) if !driver_key.is_empty() => {
+            let mut dev = DeviceSource::new(
+                Source::AsioHost {
+                    driver_key: driver_key.clone(),
+                    driver_name: driver_name.clone(),
+                },
+                audio_capture::CaptureOptions { preferred_rate: Some(rate), ..Default::default() },
+                false,
+            );
+            let _ = dev.reopen();
+            Some(ActiveSource::Capture(dev))
+        }
         _ => None,
     }
 }
@@ -3151,17 +3163,22 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
     let opened = match open_source(&source, preferred) {
         Ok(o) => o,
         Err(m) => {
-            let stand_in = loopback_may_replace(&source).then(|| {
-                tracing::warn!("audio source: {source} cannot be opened, capturing System Loopback instead");
-                default_guard.follow(&SourceRequest::SystemLoopback);
-                open_source(&SourceRequest::SystemLoopback, preferred).ok()
-            });
-            let Some(o) = stand_in.flatten() else {
-                host.disconnect();
-                return inner.notify(StreamState::Error, m);
-            };
-            source = SourceRequest::SystemLoopback;
-            o
+            if matches!(source, SourceRequest::AsioHost { .. }) {
+                tracing::warn!("audio source: {source} cannot be opened yet ({m:?}), waiting without disconnecting");
+                None
+            } else {
+                let stand_in = loopback_may_replace(&source).then(|| {
+                    tracing::warn!("audio source: {source} cannot be opened, capturing System Loopback instead");
+                    default_guard.follow(&SourceRequest::SystemLoopback);
+                    open_source(&SourceRequest::SystemLoopback, preferred).ok()
+                });
+                let Some(o) = stand_in.flatten() else {
+                    host.disconnect();
+                    return inner.notify(StreamState::Error, m);
+                };
+                source = SourceRequest::SystemLoopback;
+                o
+            }
         }
     };
     let format = source_format(&opened, preferred);
@@ -3641,9 +3658,14 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
             let opened = match open_source(&next, format.sample_rate) {
                 Ok(o) => o,
                 Err(m) => {
-                    inner.notify(StreamState::Error, m);
-                    lost_for_good = true;
-                    break;
+                    if matches!(next, SourceRequest::AsioHost { .. }) {
+                        tracing::warn!("audio source: {next} cannot be opened yet ({m:?}), waiting without disconnecting");
+                        None
+                    } else {
+                        inner.notify(StreamState::Error, m);
+                        lost_for_good = true;
+                        break;
+                    }
                 }
             };
             let new_format = source_format(&opened, format.sample_rate);
@@ -3851,6 +3873,7 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
                     inner.stream_info(info.clone());
                 }
                 dev.start(capture, &input);
+                publish_asio(&current_source, &info);
             }
         }
         if active.waiting() != info.source.waiting {

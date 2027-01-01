@@ -32,8 +32,14 @@ impl Opened {
     ) -> Result<Self, CaptureError> {
         #[cfg(windows)]
         {
-            let session = win_sys::asio::AsioHostSession::open(driver_key, preferred_rate)
-                .map_err(|(code, msg)| CaptureError::windows("asio_host::open", code, msg))?;
+            const AUDCLNT_E_DEVICE_IN_USE: i32 = 0x8889_000A_u32 as i32;
+            let session = win_sys::asio::AsioHostSession::open(driver_key, preferred_rate).map_err(
+
+                |(code, msg)| {
+                    let effective = if code == -1 { AUDCLNT_E_DEVICE_IN_USE } else { code };
+                    CaptureError::windows("asio_host::open", effective, msg)
+                },
+            )?;
 
             let format = Format {
                 sample_rate: session.sample_rate(),
@@ -66,18 +72,23 @@ impl Opened {
         }
     }
 
-    /// Reads interleaved `f32` PCM frames from the ASIO driver and forwards
-    /// them to `sink` until stopped or invalidated by a sample rate / buffer reset.
+    /// Reads interleaved `f32` PCM frames from the ASIO driver in fixed 10 ms chunks
+    /// and forwards them to `sink` until stopped or invalidated.
     pub(crate) fn run(self, mut sink: Box<dyn Sink>, shared: Arc<Shared>) {
         #[cfg(windows)]
         {
             let _mmcss = crate::register_mmcss();
             let fmt = self.format;
-            let rate = fmt.sample_rate.max(8_000);
+            let rate = fmt.sample_rate.max(8_000) as usize;
             let frame_bytes = fmt.bytes_per_frame();
-            // Process in ~10 ms chunks to match BlueCaster's packetizer cadence.
-            let chunk_frames = (rate as usize / 100).max(64);
+
+            // Match BlueCaster's fixed 10 ms packetizer cadence, 60 ms prefill cushion,
+            // and 180 ms high-water lag cap (proven stress-tested bridge parameters).
+            let chunk_frames = (rate / 100).max(64);
+            let target_prefill = (rate * 60 / 1000).max(chunk_frames * 4);
+            let high_water = target_prefill * 3;
             let mut buf = vec![0u8; chunk_frames * frame_bytes];
+            let mut prefilled = false;
 
             while !shared.stop.load(Ordering::Acquire) {
                 if self.session.is_invalidated() {
@@ -89,16 +100,44 @@ impl Opened {
                     return;
                 }
 
-                let frames = self.session.read_bytes(&mut buf, 10);
-                if frames > 0 {
-                    let byte_len = frames * frame_bytes;
-                    sink.audio(&buf[..byte_len], frames, fmt);
-                    shared.frames.fetch_add(frames as u64, Ordering::Relaxed);
-                } else {
-                    // Keep the Bluetooth link fed with silence while the ASIO producer is idle.
-                    sink.silence(chunk_frames, fmt);
-                    shared.silence_frames.fetch_add(chunk_frames as u64, Ordering::Relaxed);
-                    shared.filled_frames.fetch_add(chunk_frames as u64, Ordering::Relaxed);
+                let mut avail_frames = self.session.available_frames();
+                if avail_frames > high_water {
+                    self.session.trim_to_frames(target_prefill);
+                    avail_frames = self.session.available_frames();
+                }
+
+                if !prefilled {
+                    if avail_frames >= target_prefill {
+                        prefilled = true;
+                    } else if !self.session.wait_for_data(10) {
+                        // Keep the Bluetooth link open with silence while the ASIO producer is idle.
+                        sink.silence(chunk_frames, fmt);
+                        shared.silence_frames.fetch_add(chunk_frames as u64, Ordering::Relaxed);
+                        shared.filled_frames.fetch_add(chunk_frames as u64, Ordering::Relaxed);
+                        continue;
+                    }
+                }
+
+                if prefilled {
+                    let mut drained = false;
+                    while self.session.available_frames() >= chunk_frames {
+                        if shared.stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let read = self.session.read_bytes(&mut buf);
+                        if read == chunk_frames {
+                            sink.audio(&buf, chunk_frames, fmt);
+                            shared.frames.fetch_add(chunk_frames as u64, Ordering::Relaxed);
+                            drained = true;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    if !drained {
+                        // Wait for the next ASIO callback block without injecting silence into active audio.
+                        let _ = self.session.wait_for_data(10);
+                    }
                 }
             }
 

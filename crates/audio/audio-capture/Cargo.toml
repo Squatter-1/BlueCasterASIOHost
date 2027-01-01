@@ -13,6 +13,7 @@ audio-devices.workspace = true
 # remote.rs: the capture agent's audio link and control frames
 pcm-link.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
 # The test signals the tone thread plays in place of the tone
 test-signal.workspace = true

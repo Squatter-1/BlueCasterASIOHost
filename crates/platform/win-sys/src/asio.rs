@@ -3,6 +3,7 @@
 
 use std::ffi::{c_char, c_void, CStr, OsString};
 use std::os::windows::ffi::OsStringExt;
+use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -53,9 +54,11 @@ pub struct AsioDriverInfo {
     pub display_name: String,
     /// COM class identifier string (e.g. `"{01234567-89AB-CDEF-0123-456789ABCDEF}"`).
     pub clsid: String,
+    /// Lowercase DLL filename extracted from `HKCR\CLSID\{clsid}\InprocServer32`.
+    pub dll_name: String,
 }
 
-/// Enumerates all valid 64-bit ASIO drivers registered on the system.
+/// Enumerates all registered 64-bit ASIO drivers whose COM server DLL exists on disk.
 pub fn enumerate_asio_drivers() -> Vec<AsioDriverInfo> {
     let mut drivers = Vec::new();
     let subkey: Vec<u16> = ASIO_REGISTRY_ROOT.encode_utf16().collect();
@@ -144,9 +147,19 @@ pub fn enumerate_asio_drivers() -> Vec<AsioDriverInfo> {
         } == ERROR_SUCCESS;
 
         if com_exists {
+            let dll_path = read_reg_sz(clsid_hkey, "").unwrap_or_default();
             unsafe {
                 let _ = RegCloseKey(clsid_hkey);
             }
+            let path = Path::new(dll_path.trim().trim_matches('"'));
+            if !dll_path.is_empty() && !path.exists() {
+                continue;
+            }
+            let dll_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_lowercase();
             let display_name = if description.trim().is_empty() {
                 key_name.clone()
             } else {
@@ -156,6 +169,7 @@ pub fn enumerate_asio_drivers() -> Vec<AsioDriverInfo> {
                 key_name,
                 display_name,
                 clsid,
+                dll_name,
             });
         }
     }
@@ -298,32 +312,19 @@ unsafe impl Send for CallbackContext {}
 unsafe impl Sync for CallbackContext {}
 
 impl CallbackContext {
-    fn push_interleaved(&self, src: &[f32]) {
-        let frames = src.len() / self.channels;
-        if frames == 0 {
-            return;
-        }
-        let w = self.write_pos.load(Ordering::Relaxed);
-        let r = self.read_pos.load(Ordering::Acquire);
-        let used = w.saturating_sub(r) as usize;
-        let free = self.ring_frames.saturating_sub(used);
-        let to_write = frames.min(free);
-        if to_write == 0 {
-            return;
-        }
-        let ring_ptr = self.ring.as_ptr() as *mut f32;
-        for f in 0..to_write {
-            let slot = ((w as usize + f) % self.ring_frames) * self.channels;
-            let s_off = f * self.channels;
-            for c in 0..self.channels {
-                unsafe {
-                    *ring_ptr.add(slot + c) = src[s_off + c];
-                }
-            }
-        }
-        self.write_pos.store(w + to_write as u64, Ordering::Release);
-        unsafe {
-            let _ = SetEvent(self.data_event);
+    fn available_frames(&self) -> usize {
+        let w = self.write_pos.load(Ordering::Acquire);
+        let r = self.read_pos.load(Ordering::Relaxed);
+        w.saturating_sub(r) as usize
+    }
+
+    fn trim_to_frames(&self, keep_frames: usize) {
+        let w = self.write_pos.load(Ordering::Acquire);
+        let r = self.read_pos.load(Ordering::Relaxed);
+        let avail = w.saturating_sub(r) as usize;
+        if avail > keep_frames {
+            let drop_frames = (avail - keep_frames) as u64;
+            self.read_pos.store(r + drop_frames, Ordering::Release);
         }
     }
 
@@ -357,7 +358,19 @@ unsafe extern "C" fn on_buffer_switch(double_buffer_index: i32, _direct_process:
     let idx = if double_buffer_index == 0 { 0 } else { 1 };
     let frames = ctx.buffer_frames;
     let ch_count = ctx.channels;
-    let mut temp = vec![0.0f32; frames * ch_count];
+
+    let w = ctx.write_pos.load(Ordering::Relaxed);
+    let r = ctx.read_pos.load(Ordering::Acquire);
+    let used = w.saturating_sub(r) as usize;
+    let free = ctx.ring_frames.saturating_sub(used);
+    let to_write = frames.min(free);
+    if to_write == 0 {
+        return;
+    }
+
+    let ring_ptr = ctx.ring.as_ptr() as *mut f32;
+    let ring_slice = unsafe { std::slice::from_raw_parts_mut(ring_ptr, ctx.ring_frames * ch_count) };
+    let start_frame = w as usize % ctx.ring_frames;
 
     for (ch, info) in ctx.buffer_infos.iter().enumerate() {
         let buf_ptr = info.buffers[idx];
@@ -366,10 +379,23 @@ unsafe extern "C" fn on_buffer_switch(double_buffer_index: i32, _direct_process:
         }
         let stype = ctx.sample_types.get(ch).copied().unwrap_or(18);
         unsafe {
-            decode_channel(buf_ptr, stype, frames, ch, ch_count, &mut temp);
+            decode_channel_ring(
+                buf_ptr,
+                stype,
+                to_write,
+                ch,
+                ch_count,
+                start_frame,
+                ctx.ring_frames,
+                ring_slice,
+            );
         }
     }
-    ctx.push_interleaved(&temp);
+
+    ctx.write_pos.store(w + to_write as u64, Ordering::Release);
+    unsafe {
+        let _ = SetEvent(ctx.data_event);
+    }
 }
 
 unsafe extern "C" fn on_buffer_switch_time_info(
@@ -420,13 +446,16 @@ unsafe extern "C" fn on_asio_message(
     }
 }
 
-/// Decodes one ASIO channel buffer into interleaved `f32` samples.
-unsafe fn decode_channel(
+/// Decodes one ASIO channel buffer directly into the interleaved `f32` ring buffer.
+#[allow(clippy::too_many_arguments)]
+unsafe fn decode_channel_ring(
     src: *const c_void,
     sample_type: i32,
     frames: usize,
     ch: usize,
     stride: usize,
+    start_frame: usize,
+    ring_frames: usize,
     dst: &mut [f32],
 ) {
     match sample_type {
@@ -434,8 +463,8 @@ unsafe fn decode_channel(
         16 => {
             let p = src as *const i16;
             for f in 0..frames {
-                let s = unsafe { *p.add(f) } as f32 / 32768.0;
-                dst[f * stride + ch] = s;
+                let slot = ((start_frame + f) % ring_frames) * stride + ch;
+                dst[slot] = unsafe { *p.add(f) } as f32 / 32768.0;
             }
         }
         // ASIOSTInt24LSB = 17
@@ -446,29 +475,32 @@ unsafe fn decode_channel(
                 let b1 = unsafe { *p.add(f * 3 + 1) } as i32;
                 let b2 = unsafe { *p.add(f * 3 + 2) } as i8 as i32;
                 let v = (b2 << 16) | (b1 << 8) | b0;
-                dst[f * stride + ch] = v as f32 / 8_388_608.0;
+                let slot = ((start_frame + f) % ring_frames) * stride + ch;
+                dst[slot] = v as f32 / 8_388_608.0;
             }
         }
         // ASIOSTInt32LSB = 18
         18 => {
             let p = src as *const i32;
             for f in 0..frames {
-                let s = unsafe { *p.add(f) } as f64 / 2_147_483_648.0;
-                dst[f * stride + ch] = s as f32;
+                let slot = ((start_frame + f) % ring_frames) * stride + ch;
+                dst[slot] = (unsafe { *p.add(f) } as f64 / 2_147_483_648.0) as f32;
             }
         }
         // ASIOSTFloat32LSB = 19
         19 => {
             let p = src as *const f32;
             for f in 0..frames {
-                dst[f * stride + ch] = unsafe { *p.add(f) };
+                let slot = ((start_frame + f) % ring_frames) * stride + ch;
+                dst[slot] = unsafe { *p.add(f) };
             }
         }
         // ASIOSTFloat64LSB = 20
         20 => {
             let p = src as *const f64;
             for f in 0..frames {
-                dst[f * stride + ch] = unsafe { *p.add(f) } as f32;
+                let slot = ((start_frame + f) % ring_frames) * stride + ch;
+                dst[slot] = unsafe { *p.add(f) } as f32;
             }
         }
         _ => {}
@@ -573,24 +605,28 @@ impl AsioHostSession {
         self.ctx.invalidated.load(Ordering::Acquire)
     }
 
-    /// Reads available interleaved `f32` frames into `dst`, waiting up to `timeout_ms`
-    /// for new callbacks from the driver.
-    pub fn read_frames(&self, dst: &mut [f32], timeout_ms: u32) -> usize {
-        let got = self.ctx.pop_interleaved(dst);
-        if got > 0 {
-            return got;
-        }
-        let wait = unsafe { WaitForSingleObject(self.ctx.data_event, timeout_ms) };
-        if wait == WAIT_OBJECT_0 {
-            self.ctx.pop_interleaved(dst)
-        } else {
-            0
-        }
+    /// Number of interleaved audio frames currently buffered in the ring.
+    pub fn available_frames(&self) -> usize {
+        self.ctx.available_frames()
     }
 
-    /// Reads available interleaved `f32` frames directly into a byte buffer `dst`
-    /// (zero-copy view over `f32` samples), waiting up to `timeout_ms` for driver callbacks.
-    pub fn read_bytes(&self, dst: &mut [u8], timeout_ms: u32) -> usize {
+    /// Discards oldest buffered frames if backlog exceeds `keep_frames`.
+    pub fn trim_to_frames(&self, keep_frames: usize) {
+        self.ctx.trim_to_frames(keep_frames);
+    }
+
+    /// Waits up to `timeout_ms` for new frames from the ASIO callback thread.
+    pub fn wait_for_data(&self, timeout_ms: u32) -> bool {
+        unsafe { WaitForSingleObject(self.ctx.data_event, timeout_ms) == WAIT_OBJECT_0 }
+    }
+
+    /// Reads exact `dst.len() / channels` interleaved `f32` frames from the ring buffer.
+    pub fn read_frames(&self, dst: &mut [f32]) -> usize {
+        self.ctx.pop_interleaved(dst)
+    }
+
+    /// Reads interleaved `f32` frames directly into byte slice `dst` without extra copies.
+    pub fn read_bytes(&self, dst: &mut [u8]) -> usize {
         let frame_bytes = self.channels as usize * std::mem::size_of::<f32>();
         if frame_bytes == 0 || dst.len() < frame_bytes {
             return 0;
@@ -599,7 +635,7 @@ impl AsioHostSession {
         let f32_slice = unsafe {
             std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut f32, max_frames * self.channels as usize)
         };
-        self.read_frames(f32_slice, timeout_ms)
+        self.read_frames(f32_slice)
     }
 }
 
@@ -641,7 +677,6 @@ fn run_sta_thread(
         }
     };
 
-    // In Steinberg ASIO, the interface IID equals the driver's own CLSID.
     let unk: windows::core::IUnknown = match unsafe { CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER) } {
         Ok(u) => u,
         Err(e) => {
@@ -687,6 +722,21 @@ fn run_sta_thread(
         actual_rate_f64 = desired_rate.max(48_000) as f64;
     }
     let actual_rate = actual_rate_f64.round() as u32;
+
+    // Bit-Transparent Gate: never allow sample rate mismatch with the Bluetooth codec.
+    // If another host (e.g. a DAW) locked the ASIO driver at a different rate, refuse
+    // opening so the stream stays connected on silence with a UI warning instead of resampling.
+    if desired_rate >= 8000 && actual_rate != desired_rate {
+        unsafe {
+            (vtbl.release)(asio_ptr);
+            CoUninitialize();
+        }
+        let _ = init_tx.send(Err((
+            -1,
+            format!("ASIO driver locked at {actual_rate} Hz (codec requires {desired_rate} Hz)"),
+        )));
+        return;
+    }
 
     let mut in_channels = 0i32;
     let mut out_channels = 0i32;
@@ -739,7 +789,7 @@ fn run_sta_thread(
         });
     }
 
-    let ring_frames = ((actual_rate as usize) / 5).max(pref_size as usize * 8);
+    let ring_frames = ((actual_rate as usize) / 2).max(pref_size as usize * 16);
     let ctx = Arc::new(CallbackContext {
         channels: use_channels,
         buffer_frames: pref_size as usize,
@@ -760,8 +810,7 @@ fn run_sta_thread(
         buffer_switch_time_info: on_buffer_switch_time_info,
     });
 
-    let ctx_raw = Arc::as_ptr(&ctx) as u64;
-    ACTIVE_CTX.store(ctx_raw, Ordering::Release);
+    ACTIVE_CTX.store(Arc::as_ptr(&ctx) as u64, Ordering::Release);
 
     let buf_ptr = ctx.buffer_infos.as_ptr() as *mut AsioBufferInfo;
     let create_res = unsafe {
@@ -774,7 +823,8 @@ fn run_sta_thread(
         )
     };
     if create_res != ASE_OK {
-        ACTIVE_CTX.store(0, Ordering::Release);
+    let ctx_raw = Arc::as_ptr(&ctx) as u64;
+    let _ = ACTIVE_CTX.compare_exchange(ctx_raw, 0, Ordering::AcqRel, Ordering::Acquire);
         unsafe {
             (vtbl.release)(asio_ptr);
             CoUninitialize();
@@ -783,19 +833,22 @@ fn run_sta_thread(
         return;
     }
 
-    let start_res = unsafe { (vtbl.start)(asio_ptr) };
-    if start_res != ASE_OK {
+    if unsafe { (vtbl.start)(asio_ptr) } != ASE_OK {
         ACTIVE_CTX.store(0, Ordering::Release);
         unsafe {
             (vtbl.dispose_buffers)(asio_ptr);
             (vtbl.release)(asio_ptr);
             CoUninitialize();
         }
-        let _ = init_tx.send(Err((start_res, format!("IASIO::start failed: {start_res}"))));
+        let _ = init_tx.send(Err((-1, "IASIO::start failed".into())));
         return;
     }
 
     let _ = init_tx.send(Ok((actual_rate, use_channels as u16, ctx.clone())));
+
+    // Clear any initial rate-change echo emitted right after IASIO::start().
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    ctx.invalidated.store(false, Ordering::Release);
 
     let handles = [stop_event];
     loop {
