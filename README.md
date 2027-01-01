@@ -1,99 +1,68 @@
-# BlueCaster
+# BlueCaster ASIO Host — Bit-Transparent Direct PCM Capture
 
-**Hi-Fi Bluetooth audio for Windows.** BlueCaster turns your Bluetooth adapter into a Hi-Fi audio transmitter. It streams Hi-Fi codecs like **LDAC@96 kHz**, **LHDC V5@192 kHz** and **aptX Adaptive** to your headphones and earbuds. Windows doesn't support any of these codecs on its own.
+## Project Goal
 
-- **Works with the Bluetooth you already have.** The built-in Intel, Realtek or MediaTek Bluetooth on many laptops works, and so does an inexpensive USB dongle. BlueCaster takes over the adapter, and one click gives it back to Windows.
-- **A headset mic that stays out of the way.** The mic turns on only while an app is recording, so your music plays at full quality the rest of the time. Noise suppression and gain control are built in.
-- **No extra tools needed.** BlueCaster sets up the adapter right in the app, without Zadig ([how it works](https://seiyafunaokajp.github.io/BlueCaster/architecture)).
+Integrate a native **64-bit Steinberg ASIO 2.3 Host** directly into `bluecaster-core` to capture a **bit-transparent PCM stream** from audio sources (DAWs, Hi-Fi audio players, virtual ASIO routers, and pro-audio interfaces), bypassing the Windows audio mixer (WASAPI), software resamplers, parametric EQ, crossfeed, matrix mixers, and digital volume scaling.
 
-![BlueCaster's Codecs screen, streaming LDAC 990 kbps / 96 kHz to Sony WH-1000XM4, with its card above Windows Quick Settings](docs/images/app_sample.png)
+Compatible drivers are discovered and filtered through a verified whitelist manifest (`asio_drivers.json`) using deterministic identifiers (`CLSID`, `InprocServer32` DLL filename, and `HKLM\SOFTWARE\ASIO` subkey names). This prevents one-way player output shims and disconnected DAW hardware controller stubs from appearing in the UI.
 
-**[Download](https://github.com/SeiyaFunaokaJP/BlueCaster/releases)** (installer `-setup.exe` or `-portable.zip`) | **[Documentation](https://seiyafunaokajp.github.io/BlueCaster/)**
+---
 
-## Codecs
+## ASIO Host Architectural Contract
 
-| Codec | Bitrate | Sample rate | Bit depth |
-|-------|---------|-------------|-----------|
-| LHDC V5 | 400–1000 kbps, ABR 160–400 | 44.1–192 kHz | 16/24 bit |
-| LDAC | 330/660/990 kbps | 44.1–96 kHz | 16/24/32 bit |
-| aptX Adaptive | 265/427 kbps (96 kHz: 646) | 48/96 kHz | 24 bit |
-| Opus (Android) | 256 kbps | 48 kHz | 16 bit |
-| aptX HD | 529/576 kbps | 44.1/48 kHz | 24 bit |
-| aptX | 352/384 kbps | 44.1/48 kHz | 16 bit |
-| aptX Low Latency | 352/384 kbps | 44.1/48 kHz | 16 bit |
-| AAC | up to 256 kbps | 44.1/48 kHz | 16 bit |
-| SBC XQ | up to 552 kbps | 44.1/48 kHz | 16 bit |
-| SBC | up to ~345 kbps | 44.1/48 kHz | 16 bit |
-| FastStream | 198/216 kbps | 44.1/48 kHz | 16 bit |
-| SSC (Samsung) | 192 kbps (96 kHz: 584) | 44.1/48/96 kHz | 16/24 bit |
-| LC3 (LE Audio) | 32–124 kbps per channel | 16/24/32/48 kHz | 16 bit |
-| LC3 LL (LE Audio) | 64–124 kbps per channel | 32/48 kHz | 16 bit |
+### 1. Sample Rate Orchestration (Bluetooth Codec Master Clock)
+* **Master Clock:** The active Bluetooth codec (LDAC, LHDC V5, aptX Adaptive, aptX HD, AAC, SBC, etc.) dictates the target sample rate (`desired_rate`).
+* **Slave Source:** When opening an ASIO driver, the host queries `IASIO::canSampleRate(desired_rate)`, sets `IASIO::setSampleRate(desired_rate)`, and reads back the actual hardware/driver rate via `IASIO::getSampleRate(&mut actual_rate)`.
+* **Strict Bit-Transparent Gate (Zero Resampling):**
+  * If the ASIO driver is locked by another host (such as a DAW) at a different sample rate (`actual_rate != desired_rate`) or is temporarily unavailable, **BlueCaster refuses to open the driver** and **never invokes a software resampler**.
+  * **Connection-Preserving Standby:** The Bluetooth link to the headphones remains active (streaming silence at the codec rate), the selected ASIO driver stays saved in the profile, and a native warning banner appears beneath the output source dropdown indicating the required sample rate.
+  * **Automatic Recovery:** Once the audio source or ASIO driver sample rate is switched to match the Bluetooth codec rate, the background supervisor (`DeviceSource::reopen`) automatically opens the driver, clears the warning banner, and begins 1:1 bit-transparent PCM streaming.
 
-## Requirements
+### 2. Buffering & Packetizer Pacing Contract
+* **Zero-Allocation RT Callback (`bufferSwitch`):** No heap allocations occur inside the ASIO driver interrupt thread; raw samples (`Int16LSB`, `Int24LSB`, `Int32LSB`, `Float32LSB`, `Float64LSB`) are decoded directly into a lock-free SPSC ring buffer as interleaved `f32`.
+* **Prefill Cushion & Fixed 10 ms Chunking:**
+  * Target prefill (`target_prefill`): **60 ms** (`rate * 60 / 1000` frames) to absorb ASIO callback jitter.
+  * Encoder feed cadence (`chunk_frames`): **strictly fixed 10 ms blocks** (`rate / 100` frames), preventing Bluetooth HCI queue saturation caused by small burst packets.
+  * Latency drift cap (`high_water`): **180 ms** (`target_prefill * 3`), trimming stale backlog frames back to `target_prefill`.
+  * Silence (`sink.silence`) is injected **only** before the initial `target_prefill` threshold is reached and is never interleaved into an active audio stream.
 
-- **Windows 10 or 11**, x64 or ARM64 (ARM64 not yet tested on real hardware)
-- **A USB Bluetooth adapter for BlueCaster**. A separate dongle is recommended. A built-in adapter also works if it is a USB device (as on many laptops), but Windows loses its own Bluetooth while BlueCaster uses it. See [Recommended Adapters](https://seiyafunaokajp.github.io/BlueCaster/setup#adapters) and the [verified hardware](https://seiyafunaokajp.github.io/BlueCaster/hardware).
+### 3. Full DSP Bypass (`bypass_dsp = true`)
+When `SourceRequest::AsioHost` is active, `PipelineConfig` disables all intermediate processing stages:
+* Software mute and volume scaling (`mute = None`);
+* Parametric equalizer (`media_eq = None`);
+* Crossfeed (`crossfeed = None`);
+* Channel swap (`swap = None`);
+* Channel mapping and matrix mixing (`map = None`, `mix = None`).
 
-Support for [macOS 14.6 or later](https://seiyafunaokajp.github.io/BlueCaster/setup#macos) and [Linux](https://seiyafunaokajp.github.io/BlueCaster/setup#linux) is experimental, and neither has a release yet.
+### 4. Trusted ASIO Driver Verification (`asio_drivers.json`)
+A driver is listed in the capture source dropdown only when:
+1. It is registered under `HKLM\SOFTWARE\ASIO\<DriverKey>` with a valid `CLSID`.
+2. Its `HKCR\CLSID\{CLSID}\InprocServer32` server exists and the target `.dll` file is present on disk.
+3. It supports input capture channels (`is_input = 1`) and matches an entry in `asio_drivers.json` by exact `CLSID`, `.dll` filename, or registry key name (an optional external `asio_drivers.json` placed next to the executable overrides the embedded manifest at runtime).
 
-### Why does BlueCaster take over a whole adapter?
+---
 
-Windows loads only kernel drivers signed through Microsoft, and that requires an EV code signing certificate (several hundred US dollars a year, usually issued only to companies). Instead, BlueCaster switches the adapter to WinUSB, Microsoft's own signed driver, and runs the Bluetooth stack in user mode. Windows can keep using another adapter:
+## Modified Layers & Files
 
-```mermaid
-flowchart LR
-    bc["BlueCaster"] -->|WinUSB| a1["Adapter for BlueCaster"] -. "LDAC, LHDC V5, ..." .-> hp["Headphones"]
-    win["Windows Bluetooth"] --> a2["Another adapter,<br>such as the built-in one"] -.-> kb["Mouse, keyboard, ..."]
-```
+### New Files
+* `crates/platform/win-sys/src/asio.rs` — Windows registry scanner (`HKLM\SOFTWARE\ASIO`), COM STA thread (`COINIT_APARTMENTTHREADED`), Steinberg `IASIO` vtable FFI wrapper, zero-allocation ring buffer sample decoder, and sample rate negotiation.
+* `crates/audio/audio-capture/src/asio_host.rs` — Safe (`#![forbid(unsafe_code)]`) capture backend for `audio-capture` implementing the 60 ms prefill cushion, fixed 10 ms chunking, and `EndReason::DeviceInvalidated` signaling.
+* `crates/audio/audio-capture/asio_drivers.json` — Embedded whitelist manifest of verified 64-bit ASIO drivers supporting the ASIO Host input capture contract.
 
-If you'd rather keep things simple, commercial software with a signed driver works with the built-in Bluetooth.
+### Modified Source Files
+* `crates/platform/win-sys/src/lib.rs` — Exports `pub mod asio` along with `AsioDriverInfo`, `AsioHostSession`, `enumerate_asio_drivers`, and `set_target_sample_rate`.
+* `crates/audio/audio-capture/src/lib.rs` — Adds `Source::AsioHost`, sets `opens_here = true` (in-process execution in `bluecaster-core`), adds `Backend::AsioHost`, and filters discovered drivers through `asio_drivers.json`.
+* `crates/audio/audio-capture/src/request.rs` — Adds `SourceRequest::AsioHost { driver_key, driver_name }`, `SourceInfo` serialization (`kind = "asio"`), and `Display` formatting.
+* `crates/audio/audio-capture/src/path.rs` — Handles `SourceRequest::AsioHost` in `capture_source`.
+* `crates/app/ui-model/src/view/devices.rs` — Populates verified ASIO drivers in the capture source dropdown (`asio:<key_name>`), persists selections in the profile, and renders `format_warning` when the driver is unavailable or locked at a mismatched sample rate.
+* `crates/app/ui-model/src/view/stream.rs` — Displays the active ASIO driver title (`<Driver Name> (ASIO)`) on the live stream card.
+* `crates/app/core/src/profiles.rs` — Maps the `"asio"` profile capture mode to `SourceRequest::AsioHost`.
+* `crates/app/core/src/broadcast_volume.rs` — Excludes `SourceRequest::AsioHost` from Windows endpoint volume binding.
+* `crates/app/core/src/volume_sync.rs` — Disables Windows system volume synchronization (`EndpointChoice::for_stream`) for `SourceRequest::AsioHost`.
+* `crates/app/core/src/surround_rear.rs` — Handles `SourceRequest::AsioHost` in surround rear channel routing.
+* `crates/app/core/src/voice.rs` — Handles `SourceRequest::AsioHost` in `uplink_source`.
+* `crates/app/core/src/stream.rs` — Manages the ASIO capture lifecycle, enforces `bypass_dsp = true`, publishes the codec sample rate (`publish_asio`), and keeps the Bluetooth session alive in `DeviceSource` standby mode when the ASIO driver is busy or locked at a mismatched sample rate.
 
-## Setup
-
-1. **Install**: run `BlueCaster-<version>-win64-setup.exe` (`-arm64-setup.exe` on ARM64; no administrator rights needed), or extract the portable zip and run `bluecaster.exe`. Installing over v1 or A2DP Windows Bridge 2.0.x replaces the old version and keeps its settings, pairings and firmware.
-2. **Plug in the adapter and follow the first-run setup**: choose the adapter, press **Set up this adapter**, then press **Connect** next to your headphones. BlueCaster assigns WinUSB to the adapter and downloads any firmware a Realtek adapter needs.
-3. After that, connect from **Home** or the tray icon.
-
-> **Warning:** While WinUSB is assigned, Windows' own Bluetooth cannot use the adapter. **Adapters > Restore original driver** returns the adapter to Windows at any time; the uninstaller offers the same option.
-
-See the [Setup guide](https://seiyafunaokajp.github.io/BlueCaster/setup) and the [Usage guide](https://seiyafunaokajp.github.io/BlueCaster/usage). If audio drops out or connections fail, see [Dropouts and Connection Problems](https://seiyafunaokajp.github.io/BlueCaster/wireless).
-
-## Features
-
-- **Codec choice**: uses the best codec your headphones support, or the one you choose; ABR for LHDC V5, LDAC and aptX Adaptive
-- **LE Audio**: LC3 to LE Audio headphones and earbuds with a Bluetooth 5.2 adapter. LE Audio works on some adapters, but is not reliable on the MediaTek MT7925 yet ([details](https://seiyafunaokajp.github.io/BlueCaster/usage#le-audio))
-- **Auracast broadcast (experimental, developer mode only)**: LC3 to any number of Auracast receivers, as stereo, mono, left / right as two broadcasts, or a **matrix** of four speakers (front and rear, each stereo or one broadcast per speaker) from a multichannel source, with a live mixer (gains, presets, delay, polarity) and front and rear rates of their own. One broadcast per speaker needs an adapter that runs more than two BIGs: the ASUS BT600 runs two; an **nRF5340 DK** with the firmware in [tools/nrf5340-hci](tools/nrf5340-hci/README.md) runs four ([details](docs/le-audio-dev.md))
-- **Capture**: all system audio, a virtual audio device (e.g. VB-CABLE), another sound device, or one application
-- **Runs in the tray**: keeps streaming when the window is closed, and reconnects after a dropped link or sleep
-- **Keeps Windows pairings**: headphones that Windows paired through the adapter connect without pairing again
-- **Headphone controls**: volume sync and play / pause / next / previous
-- **Equalizer**: up to 16 points for each device, with presets and Equalizer APO / AutoEq import ([details](https://seiyafunaokajp.github.io/BlueCaster/usage#equalizer))
-- **Diagnostics**: link quality, AFH (avoids your Wi-Fi channels), connection flow, log, HCI capture
-- **Command line**: `bluecaster-core.exe --cli` ([CLI Mode](https://seiyafunaokajp.github.io/BlueCaster/usage#cli-mode))
-- **Updates**: checks for updates daily. **Update now** downloads the new version and installs it once the audio device disconnects
-- **12 languages**: English, Japanese, Chinese (Simplified / Traditional), Korean, German, French, Spanish, Ukrainian, Russian, Turkish, Brazilian Portuguese
-- **Headset microphone**: use your headphones' microphone in Windows apps through a virtual audio cable such as VB-CABLE, with gain, noise suppression, a noise gate and a compressor. While the microphone is on, classic Bluetooth headphones drop to call quality, and LE Audio headphones play at the microphone's sample rate, usually 32 kHz ([details](https://seiyafunaokajp.github.io/BlueCaster/usage#codecs))
-- **Works with** third-party apps such as earbud control apps: [Works With](https://seiyafunaokajp.github.io/BlueCaster/works-with) (not supported by this project)
-
-## Building
-
-Requirements: **Rust** (via rustup), **Visual Studio 2022+** with the C++ desktop workload, **Git**, **PowerShell 7**.
-
-```powershell
-git clone --recursive https://github.com/SeiyaFunaokaJP/BlueCaster.git
-cd BlueCaster
-pwsh ./build.ps1                      # bluecaster.exe, bluecaster-core.exe, bluecaster-driver.exe in target/release/
-pwsh ./build.ps1 -Release -Arch x64   # installer and portable zip (-Arch arm64 for ARM64)
-```
-
-Double-clicking `build.bat` runs the first command. The other switches (debug build, tests, emulator test) are listed at the top of [build.ps1](build.ps1). See [Building](https://seiyafunaokajp.github.io/BlueCaster/building) for step-by-step instructions and [Architecture](https://seiyafunaokajp.github.io/BlueCaster/architecture) for how the programs fit together.
-
-The nRF5340 DK firmware for Auracast is a separate nRF Connect SDK project: see [tools/nrf5340-hci](tools/nrf5340-hci/README.md).
-
-## License
-
-The BlueCaster source code is dual-licensed under the **Apache License 2.0** ([LICENSE-APACHE](LICENSE-APACHE)) or the **MIT License** ([LICENSE-MIT](LICENSE-MIT)), at your option. See [LICENSE](LICENSE).
-
-> **Important:** The distributed programs include [BTstack](https://github.com/bluekitchen/btstack), whose license allows use and redistribution only for **personal, non-commercial purposes** ("solely for personal benefit and not for any commercial purpose or for monetary gain"). Commercial licenses are available from BlueKitchen GmbH.
-
-Third-party libraries (BTstack, libldac, libopenaptx, fdk-aac, the LHDC V5 encoder, libopus, the SSC encoder, GPUI and others) come under their own licenses; see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+### Modified Dependency Manifests (`Cargo.toml`)
+* `crates/audio/audio-capture/Cargo.toml` — Adds `serde_json.workspace = true` to `[dependencies]` for parsing `asio_drivers.json`.
+* `crates/app/ui-model/Cargo.toml` — Adds `audio-capture.workspace = true` to `[dependencies]` so the UI model can enumerate verified ASIO drivers.
